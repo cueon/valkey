@@ -415,6 +415,21 @@ void testOnlyFreeClusterLinkOnBufferLimitReached(clusterLink *link) {
  * Cluster link connection and message handling
  * -------------------------------------------------------------------------- */
 
+static mstime_t clusterDefaultReconnectBackoff(void) {
+    mstime_t reconnect_interval = server.cluster_node_timeout / 2;
+    if (reconnect_interval <= 0) reconnect_interval = 1;
+    mstime_t backoff = reconnect_interval / NODE_CONNECTION_RETRIES_PER_TIMEOUT;
+    if (backoff <= 0) backoff = 1;
+    return backoff;
+}
+
+static void clusterNodeGrowReconnectBackoff(clusterNode *node) {
+    mstime_t next = node->outbound_link_retry_delay > 0 ? node->outbound_link_retry_delay * 2
+                                                        : clusterDefaultReconnectBackoff();
+    if (next > server.cluster_node_timeout) next = server.cluster_node_timeout;
+    node->outbound_link_retry_delay = next;
+}
+
 /* Called when an outbound connection to a cluster node is established. */
 void clusterLinkConnectHandler(connection *conn) {
     clusterLink *link = connGetPrivateData(conn);
@@ -424,9 +439,12 @@ void clusterLinkConnectHandler(connection *conn) {
     if (connGetState(conn) != CONN_STATE_CONNECTED) {
         serverLog(LL_VERBOSE, "Connection with Node %.40s at %s:%d failed: %s", node->name, node->ip, node->cport,
                   connGetLastError(conn));
+        clusterNodeGrowReconnectBackoff(node);
         freeClusterLink(link);
         return;
     }
+
+    node->outbound_link_retry_delay = 0;
 
     /* Register a read handler from now on */
     connSetReadHandler(conn, clusterReadHandler);
@@ -505,11 +523,11 @@ void clusterConnectNodes(void) {
 
         if (node->link) continue;
 
-        /* Throttle reconnection attempts. If an inbound link exists the peer
-         * already knows us, so reconnect immediately without throttling. */
         if (!node->inbound_link) {
-            mstime_t backoff = reconnect_interval / NODE_CONNECTION_RETRIES_PER_TIMEOUT;
-            if (now - node->outbound_link_attempt_time < backoff && budget <= 0) continue;
+            mstime_t backoff = node->outbound_link_retry_delay > 0 ? node->outbound_link_retry_delay
+                                                                   : clusterDefaultReconnectBackoff();
+            if (now - node->outbound_link_attempt_time < backoff) continue;
+            if (budget <= 0) continue;
         }
         node->outbound_link_attempt_time = now;
         budget--;
@@ -525,6 +543,7 @@ void clusterConnectNodes(void) {
                         clusterLinkConnectHandler) == C_ERR) {
             serverLog(LL_DEBUG, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
                       server.neterr);
+            clusterNodeGrowReconnectBackoff(node);
             freeClusterLink(link);
         }
     }
